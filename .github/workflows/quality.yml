@@ -24,3 +24,6 @@ jobs:
         run: npm audit --audit-level=high
       - name: Production build
         run: npm run build
+
+      - name: Web generator and protected server tests
+        run: node --test web/assets/*.test.mjs web/server/*/*.test.mjs

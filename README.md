@@ -1,4 +1,10 @@
-# CombiPro — standalone application
+# CombiPro · generador de combinaciones informativas
+
+**Versión vigente del portfolio:** [CombiPro](https://manuelalvarez.dev/MSB/apps/combipro/). El código editable de la experiencia web y sus servidores está en [`web/`](web/README.md), con identidad naranja, agenda europea, mercados reales y cuotas protegidas. La versión React/Vite importada anteriormente se conserva como fuente histórica; no sobrescribir la nueva web con su build. La IA explica la aritmética, no realiza pronósticos; los perfiles son filtros de cuota y no garantizan resultados.
+
+Pruebas del nuevo código: `node --test web/assets/*.test.mjs web/server/*/*.test.mjs`. La edición web estática se sincroniza expresamente con MSB. Sin secretos, pagos ni apuestas.
+
+## Fuente React/Vite histórica
 
 CombiPro is a React/Vite frontend for exploring sports odds and generating combinations. Its numerical outputs are estimates, not guarantees of winning.
 
