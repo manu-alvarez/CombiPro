@@ -186,22 +186,41 @@ export class QuoteService{
   return {status:200,body:this.makeResult(mergeRows(rows,calendar,this.clock(),query),errors,checked)};
  }
 }
+// Observation only: do not call compute(), calendar, the provider or reserve/settle credits.
+export function quotesHealth({configured,calendarBound,ledger,cache},now=Date.now()){
+ const lastChecked=Number.isFinite(cache?.lastSuccessAt)&&cache.lastSuccessAt<=now?cache.lastSuccessAt:null;
+ const ageMs=lastChecked===null?null:now-lastChecked;
+ const fresh=lastChecked!==null&&ageMs<CACHE_TTL;
+ const hasBudget=credits(ledger??blank()).remaining>0;
+ const providerQuotaKnown=Number.isFinite(ledger?.providerRemaining);
+ const status=!configured||!calendarBound?'unconfigured':!hasBudget?'budget-exhausted':lastChecked===null?'unverified':!fresh?'stale':cache?.recentUnconfirmed>0?'partial':'cached';
+ return {service:'combipro-quotes',status,configured,calendarBound,cache:{lastChecked,ageMs,fresh},budgetAvailable:hasBudget,providerQuotaKnown,provider:'observed-cache-only'};
+}
 export class SQLiteStore{
- constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS ledger(month TEXT PRIMARY KEY, used INTEGER NOT NULL, reserved INTEGER NOT NULL, provider_remaining INTEGER)');this.sql.exec('CREATE TABLE IF NOT EXISTS quote_cache(key TEXT PRIMARY KEY, at INTEGER NOT NULL, rows TEXT)');
+ constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS ledger(month TEXT PRIMARY KEY, used INTEGER NOT NULL, reserved INTEGER NOT NULL, provider_remaining INTEGER)');this.sql.exec('CREATE TABLE IF NOT EXISTS quote_cache(key TEXT PRIMARY KEY, at INTEGER NOT NULL, rows TEXT)');}
+ recoverLegacy(){if(this.recovered)return;
   // One-time recovery of the pre-fix transport failure on 24 Dec. Provider's free /events counter independently confirmed used=0 after it, and bound-fetch fix verified on totals. Keep the prior ledger reservation; never renew other failed cache records.
-  this.sql.exec('UPDATE quote_cache SET at=0 WHERE key=? AND at=? AND rows IS NULL','soccer_epl|-|h2h',1798125269757);}
+  this.sql.exec('UPDATE quote_cache SET at=0 WHERE key=? AND at=? AND rows IS NULL','soccer_epl|-|h2h',1798125269757);this.recovered=true;}
+ cacheHealth(now){return this.sql.exec('SELECT MAX(CASE WHEN rows IS NOT NULL AND at<=? THEN at END) AS lastSuccessAt, SUM(CASE WHEN rows IS NULL AND at>? AND at<=? THEN 1 ELSE 0 END) AS recentUnconfirmed FROM quote_cache',now,now-CACHE_TTL,now).toArray()[0]??{lastSuccessAt:null,recentUnconfirmed:0};}
  ledger(month){const row=this.sql.exec('SELECT used,reserved,provider_remaining AS providerRemaining FROM ledger WHERE month=?',month).toArray()[0];return row??blank();}
  cache(key){const row=this.sql.exec('SELECT at,rows FROM quote_cache WHERE key=?',key).toArray()[0];return row?{at:row.at,rows:row.rows===null?null:JSON.parse(row.rows)}:null;}
  reserve(month,cost,keys,now){this.ctx.storage.transactionSync(()=>{const l=this.ledger(month);if(cost>credits(l).remaining)throw Error('Insufficient credits');this.sql.exec('INSERT INTO ledger(month,used,reserved,provider_remaining) VALUES(?,?,?,?) ON CONFLICT(month) DO UPDATE SET reserved=excluded.reserved,provider_remaining=excluded.provider_remaining',month,l.used,l.reserved+cost,l.providerRemaining===null?null:Math.max(0,l.providerRemaining-cost));for(const key of keys)this.sql.exec('INSERT INTO quote_cache(key,at,rows) VALUES(?,?,NULL) ON CONFLICT(key) DO UPDATE SET at=excluded.at,rows=NULL',key,now);this.sql.exec('DELETE FROM quote_cache WHERE at<?',now-2*CACHE_TTL);});}
  settle(month,reservedCost,actual,providerRemaining,records){this.ctx.storage.transactionSync(()=>{const l=this.ledger(month);if(l.reserved<reservedCost||actual>reservedCost)throw Error('Invalid settlement');this.sql.exec('UPDATE ledger SET used=?,reserved=?,provider_remaining=? WHERE month=?',l.used+actual,l.reserved-reservedCost,providerRemaining,month);for(const r of records)this.sql.exec('UPDATE quote_cache SET at=?,rows=? WHERE key=?',r.at,JSON.stringify(r.rows),r.key);});}
 }
 export class QuotesCache{
- constructor(ctx,env){this.service=new QuoteService({store:new SQLiteStore(ctx),key:env.ODDS_API_KEY,calendarFetcher:(_url,init)=>env.CALENDAR_SERVICE.fetch('https://calendar.internal/api/calendar',init)});}
- async fetch(request){try{const input=await request.json();const output=await this.service.run(input);return response(output.body,output.status);}catch{return response({rows:[],checked:Date.now(),credits:{limit:MONTH_LIMIT,used:0,reserved:0,remaining:0},errors:['Consulta no disponible.']},503);}}
+ constructor(ctx,env){this.store=new SQLiteStore(ctx);this.env=env;this.service=new QuoteService({store:this.store,key:env.ODDS_API_KEY,calendarFetcher:(_url,init)=>env.CALENDAR_SERVICE.fetch('https://calendar.internal/api/calendar',init)});}
+ async fetch(request){const health=new URL(request.url).pathname==='/health'&&request.method==='GET';try{if(health){const now=Date.now();return response(quotesHealth({configured:!!this.env.ODDS_API_KEY,calendarBound:!!this.env.CALENDAR_SERVICE,ledger:this.store.ledger(monthKey(now)),cache:this.store.cacheHealth(now)},now));}this.store.recoverLegacy();const input=await request.json();const output=await this.service.run(input);return response(output.body,output.status);}catch{if(health)return response({service:'combipro-quotes',status:'unavailable'},503);return response({rows:[],checked:Date.now(),credits:{limit:MONTH_LIMIT,used:0,reserved:0,remaining:0},errors:['Consulta no disponible.']},503);}}
 }
 const cors=origin=>({'Access-Control-Allow-Origin':origin,'Vary':'Origin'});
 export default{async fetch(request,env){
  const u=new URL(request.url),origin=request.headers.get('Origin');
+ const health=u.pathname==='/health'&&!u.search&&['GET','OPTIONS'].includes(request.method);
+ if(health){
+  if(origin&&!ORIGINS.has(origin))return response({errors:['Origen no autorizado.']},403);
+  const h=origin?cors(origin):{};
+  if(request.method==='OPTIONS')return new Response(null,{status:204,headers:{...h,'Access-Control-Allow-Methods':'GET, OPTIONS','Access-Control-Max-Age':'3600'}});
+  try{const r=await env.QUOTES.get(env.QUOTES.idFromName('shared-quotes-v1')).fetch('https://quotes.internal/health',{method:'GET'});return new Response(r.body,{status:r.status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...h}});}catch{return response({service:'combipro-quotes',status:'unavailable'},503,h);}
+ }
  if(u.pathname!=='/api/quotes'||u.search||!['POST','OPTIONS'].includes(request.method))return response({errors:['Ruta no disponible.']},404);
  if(!ORIGINS.has(origin))return response({errors:['Origen no autorizado.']},403);
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers:{...cors(origin),'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Access-Control-Max-Age':'3600'}});

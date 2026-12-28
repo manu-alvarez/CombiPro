@@ -1,6 +1,6 @@
 # CombiPro · Worker de cuotas protegidas
 
-Despliegue verificado el 24/12/2026 en Worker Free; version 20a557a9-00fa-4898-ac02-5c349809d621. Usa el enlace interno CALENDAR_SERVICE hacia combipro-calendar. Solo el adaptador de la experiencia web CombiPro, no un API de redistribución general. Único endpoint `POST /api/quotes` (sin parámetros URL). CORS para `https://manuelalvarez.dev` y `https://manu-alvarez.github.io` exclusivamente. La clave se configura mediante secreto Worker `ODDS_API_KEY` y viaja solo en cabecera de la API oficial. Nunca se registra ni se devuelve.
+Despliegue verificado el 24/12/2026 en Worker Free; version 20a557a9-00fa-4898-ac02-5c349809d621. Usa el enlace interno CALENDAR_SERVICE hacia combipro-calendar. Solo el adaptador de la experiencia web CombiPro, no un API de redistribución general. Endpoint de cuotas `POST /api/quotes` (sin parámetros URL); diagnóstico `GET /health`. CORS para `https://manuelalvarez.dev` y `https://manu-alvarez.github.io` exclusivamente. La clave se configura mediante secreto Worker `ODDS_API_KEY` y viaja solo en cabecera de la API oficial. Nunca se registra ni se devuelve.
 
 ## Contrato
 
@@ -24,3 +24,7 @@ Fuentes oficiales:
 - [The Odds API v4](https://the-odds-api.com/liveapi/guides/v4/)
 - [Mercados](https://the-odds-api.com/sports-odds-data/betting-markets.html)
 - [Cloudflare SQLite Durable Objects / transactionSync](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)
+
+## Diagnóstico sin cuota
+
+`GET /health` y su preflight son lectura de metadatos de caché y saldo agregado: nunca consultan el calendario o The Odds API, ni reservan o liquidan créditos. No exponen mercados, partidos, precios o credenciales. `status` distingue `unconfigured`, `unverified`, `budget-exhausted`, `stale`, `partial` y `cached`; `cached` indica alguna consulta reciente confirmada, no todas las ligas ni conexión actual. `budgetAvailable` indica margen según el saldo local y la última cabecera conocida; `providerQuotaKnown` avisa si dicha cabecera existe. El diagnóstico no aplica la recuperación específica de caché antigua, que sigue limitada a las consultas normales. Este contrato solo existirá tras desplegar la revisión que lo introduce.

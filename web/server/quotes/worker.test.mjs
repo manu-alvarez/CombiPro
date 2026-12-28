@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{QuoteService,validateRequest,calendarEvents,planJobs,sanitizeRows,CACHE_TTL,MONTH_LIMIT} from './worker.mjs';
+import worker,{QuoteService,validateRequest,calendarEvents,planJobs,sanitizeRows,CACHE_TTL,MONTH_LIMIT,quotesHealth,QuotesCache} from './worker.mjs';
 const now=Date.parse('2030-01-02T10:00:00Z'),time=Date.parse('2030-01-05T14:00:00Z');
 const league='soccer_epl',key='test-secret-not-a-real-key',origin='https://manuelalvarez.dev';
 const stamp=new Date(now-60000).toISOString();
@@ -77,5 +77,29 @@ test('SQLite storage statements actually execute; durable reservation and cache 
   const b=new SQLiteStore(ctx);assert.equal(b.ledger('2030-01').reserved,24);assert.throws(()=>b.reserve('2030-01',77,['bad'],now));assert.equal(b.cache('bad'),null);
   b.settle('2030-01',2,1,499,[{key:'a',at:now,rows:[{id:'sample'}]}]);assert.equal(a.ledger('2030-01').used,1);assert.equal(a.ledger('2030-01').reserved,22);assert.deepEqual(a.cache('a').rows,[{id:'sample'}]);assert.equal(a.cache('b').rows,null);
   assert.equal(a.ledger('2030-02').used,0);assert.equal(a.ledger('2030-02').reserved,0);
+ }finally{db.close();}
+});
+
+test('health exposes aggregate freshness only; no provider call, cache migration or credit mutation',async()=>{
+ const {DatabaseSync}=await import('node:sqlite');const db=new DatabaseSync(':memory:');
+ const statements=[];const ctx={storage:{sql:{exec(sql,...params){statements.push(sql);const rows=db.prepare(sql).all(...params);return{toArray:()=>rows}}},transactionSync(){throw Error('health must not reserve or settle')}}};
+ const mockEnv={ODDS_API_KEY:'mock-key-never-output',CALENDAR_SERVICE:{fetch(){throw Error('must not fetch calendar')}}};
+ try{
+  const cache=new QuotesCache(ctx,mockEnv);
+  const t=Date.now(),m=new Date(t).toISOString().slice(0,7);
+  db.prepare('INSERT INTO ledger(month,used,reserved,provider_remaining) VALUES(?,?,?,?)').run(m,2,1,400);
+  db.prepare('INSERT INTO quote_cache(key,at,rows) VALUES(?,?,?)').run('example',t-1000,JSON.stringify([{id:'not for health'}]));
+  db.prepare('INSERT INTO quote_cache(key,at,rows) VALUES(?,?,?)').run('uncertain',t-1000,null);
+  db.prepare('INSERT INTO quote_cache(key,at,rows) VALUES(?,?,?)').run('soccer_epl|-|h2h',1798125269757,null);
+  statements.length=0;let internalUrl;
+  const env={QUOTES:{idFromName(){return 'singleton'},get(){return{fetch:(url,init)=>{internalUrl=url;return cache.fetch(new Request(url,init))}}}}};
+  let r=await worker.fetch(new Request('https://x/health',{headers:{Origin:origin}}),env);
+  assert.equal(r.status,200);assert.equal(internalUrl,'https://quotes.internal/health');
+  const h=await r.json();assert.equal(h.status,'partial');assert.equal(h.cache.fresh,true);assert.equal(h.budgetAvailable,true);assert.equal(h.providerQuotaKnown,true);assert(!JSON.stringify(h).includes('not for health'));assert(!JSON.stringify(h).includes('mock-key'));
+  assert(statements.every(x=>x.startsWith('SELECT')));assert.equal(db.prepare('SELECT at FROM quote_cache WHERE key=?').get('soccer_epl|-|h2h').at,1798125269757);assert.equal(db.prepare('SELECT reserved FROM ledger WHERE month=?').get(m).reserved,1);
+  assert.equal(quotesHealth({configured:true,calendarBound:true,cache:{},ledger:{used:100,reserved:0,providerRemaining:0}},t).status,'budget-exhausted');
+  assert.equal(quotesHealth({configured:true,calendarBound:true,cache:{},ledger:{used:0,reserved:0,providerRemaining:null}},t).status,'unverified');
+  r=await worker.fetch(new Request('https://x/health?refresh=true'),env);assert.equal(r.status,404);
+  r=await worker.fetch(new Request('https://x/health',{headers:{Origin:'https://unknown.test'}}),env);assert.equal(r.status,403);
  }finally{db.close();}
 });
